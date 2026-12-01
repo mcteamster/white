@@ -5,9 +5,18 @@ import { discordSdk } from './discord';
 import { getHostPlayerID } from '@mcteamster/white-engine/plugins';
 
 // Plugin Player Data
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+interface PlayerPluginData {
+  kickedPlayers?: string[];
+}
+
+interface PlayerPlugins {
+  player?: {
+    data?: PlayerPluginData;
+  };
+}
+
 export function usePlayerData(
-  plugins: any,
+  plugins: PlayerPlugins | null | undefined,
   matchData?: Array<{ id: number; name?: string; isConnected?: boolean }> | null
 ) {
   const data = plugins?.player?.data;
@@ -15,7 +24,7 @@ export function usePlayerData(
     const connectedPlayers = (matchData ?? [])
       .filter(player => player.isConnected && player.name)
       .map(player => String(player.id));
-    const kickedPlayers = (data?.kickedPlayers ?? []) as string[];
+    const kickedPlayers = data?.kickedPlayers ?? [];
     const hostPlayerID = getHostPlayerID(connectedPlayers, kickedPlayers);
     return { hostPlayerID, kickedPlayers, connectedPlayers };
   }, [matchData, data]);

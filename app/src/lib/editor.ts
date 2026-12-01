@@ -57,7 +57,7 @@ export const useDeckEditor = () => {
             const cardsData = JSON.parse(decodeURI(atob(rawData)));
             const parsed = cardsData;
             const rawCards = Array.isArray(parsed) ? parsed : (parsed.cards ?? []);
-            const rawRules = !Array.isArray(parsed) && Array.isArray(parsed.rules) ? parsed.rules.map((r: any) => ({
+            const rawRules = !Array.isArray(parsed) && Array.isArray(parsed.rules) ? parsed.rules.map((r: Pick<Rule, 'id' | 'text' | 'timestamp'>) => ({
               id: r.id,
               text: r.text,
               timestamp: r.timestamp,
