@@ -4,6 +4,12 @@ import { Client } from '../../../engine/packages/client.ts';
 import { registerRoutes } from '../../../server/src/routes';
 import { downloadDeckJSON } from './data';
 
+type ExportContext = {
+  params: { matchID: string };
+  body?: string;
+  set: (field: string, value: string) => void;
+};
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -32,10 +38,10 @@ describe('restored-card export flow', () => {
     expect(activeCards.find(card => card.id === deckCard.id)?.location).toBe('deck');
     expect(activeCards.find(card => card.id === boxedCard.id)?.location).toBe('box');
 
-    let exportHandler: ((ctx: any) => Promise<void>) | undefined;
+    let exportHandler: ((ctx: ExportContext) => Promise<void>) | undefined;
     const server = {
       router: {
-        get: (path: string, handler: (ctx: any) => Promise<void>) => {
+        get: (path: string, handler: (ctx: ExportContext) => Promise<void>) => {
           if (path === '/export/:matchID') exportHandler = handler;
         },
       },
@@ -46,7 +52,7 @@ describe('restored-card export flow', () => {
     const ctx = {
       params: { matchID: 'BWC1' },
       body: undefined as string | undefined,
-      set: vi.fn(),
+      set: vi.fn<(field: string, value: string) => void>(),
     };
     await exportHandler!(ctx);
     const matchExport = JSON.parse(decodeURI(atob(ctx.body!)));

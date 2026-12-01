@@ -163,7 +163,7 @@ describe('generateDeckHTML XSS safety', () => {
 
   // 2.2 — description with script payload must NOT appear as a raw innerHTML assignment
   it('does not concatenate a malicious card description into an innerHTML assignment', () => {
-    const xssDesc = '<script>alert("xss")<\/script>';
+    const xssDesc = '<script>alert("xss")</script>';
     const cards: Card[] = [
       { id: 1, content: { title: 'safe title', description: xssDesc, author: 'attacker' }, location: 'deck' },
     ];
