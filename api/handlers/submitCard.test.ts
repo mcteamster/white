@@ -1,10 +1,11 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { SQSEvent } from 'aws-lambda';
 
 // ── Mock AWS SDK ──────────────────────────────────────────────────────────────
 
 const mockS3Send = vi.fn();
 const mockCFSend = vi.fn();
+const mockSnsSend = vi.fn();
 
 vi.mock('@aws-sdk/client-s3', () => ({
   S3Client: vi.fn(function () { return { send: mockS3Send }; }),
@@ -15,6 +16,11 @@ vi.mock('@aws-sdk/client-s3', () => ({
 vi.mock('@aws-sdk/client-cloudfront', () => ({
   CloudFrontClient: vi.fn(function () { return { send: mockCFSend }; }),
   CreateInvalidationCommand: vi.fn(function (input) { this.input = input; }),
+}));
+
+vi.mock('@aws-sdk/client-sns', () => ({
+  SNSClient: vi.fn(function () { return { send: mockSnsSend }; }),
+  PublishCommand: vi.fn(function (input) { this.input = input; }),
 }));
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -430,5 +436,189 @@ describe('submitHandler', () => {
         batchItemFailures: [{ itemIdentifier: messageId }],
       });
     });
+  });
+});
+
+describe('submitHandler: CardCreated publish', () => {
+  const TEST_TOPIC_ARN = 'arn:aws:sns:eu-central-1:000000000000:test-alerts';
+  const card = { title: 'Hello', description: 'A description', author: 'ghost' };
+
+  // One successful attempt: GET global.json, conditional PUT of global.json,
+  // then the card file, chunk, and manifest writes.
+  function queueSuccessfulWrite(deck: object) {
+    mockS3Send
+      .mockResolvedValueOnce(makeGetDeckResponse(deck))
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({});
+  }
+
+  function preconditionFailed() {
+    return Object.assign(new Error('PreconditionFailed'), { name: 'PreconditionFailed' });
+  }
+
+  async function loadHandler() {
+    const { submitHandler } = await import('./submitCard.js');
+    return submitHandler;
+  }
+
+  beforeEach(() => {
+    // ALERTS_TOPIC_ARN is read when the module loads, so each test loads it fresh.
+    vi.resetModules();
+    mockS3Send.mockReset();
+    mockCFSend.mockReset();
+    mockCFSend.mockResolvedValue({});
+    mockSnsSend.mockReset();
+    mockSnsSend.mockResolvedValue({ MessageId: 'sns-1' });
+    process.env.ALERTS_TOPIC_ARN = TEST_TOPIC_ARN;
+    process.env.WHITE_BUCKET = 'test-bucket';
+    process.env.DISTRIBUTION_ID = 'test-distribution';
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.mocked(console.info).mockRestore();
+    vi.mocked(console.warn).mockRestore();
+    delete process.env.ALERTS_TOPIC_ARN;
+    delete process.env.WHITE_BUCKET;
+    delete process.env.DISTRIBUTION_ID;
+  });
+
+  it('publishes one RelayEvent after the card is written', async () => {
+    queueSuccessfulWrite(makeCurrentDeck(4)); // the new card gets id 5
+    const submitHandler = await loadHandler();
+
+    const result = await submitHandler(makeSQSEvent(card));
+
+    expect(result).toBeNull();
+    expect(mockSnsSend).toHaveBeenCalledTimes(1);
+    const [command, options] = mockSnsSend.mock.calls[0];
+    expect(command.input.TopicArn).toBe(TEST_TOPIC_ARN);
+    expect(command.input.Subject).toBe('CardCreated');
+    expect(options.abortSignal).toBeInstanceOf(AbortSignal);
+
+    const event = JSON.parse(command.input.Message);
+    expect(event.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(new Date(event.timestamp).toISOString()).toBe(event.timestamp);
+    expect(event).toMatchObject({
+      source: 'white',
+      severity: 'ok',
+      title: 'Card 5 created: Hello',
+      detail: 'ghost created: A description',
+      data: { cardId: 5, author: 'ghost', date: expect.any(Number) },
+      metadata: { format: 'relay-event', event: 'CardCreated' },
+    });
+  });
+
+  it('returns null and logs a warning when the publish is rejected', async () => {
+    queueSuccessfulWrite(makeCurrentDeck(2));
+    mockSnsSend.mockRejectedValueOnce(new Error('Topic does not exist'));
+    const submitHandler = await loadHandler();
+
+    const result = await submitHandler(makeSQSEvent(card));
+
+    expect(result).toBeNull();
+    expect(console.warn).toHaveBeenCalledWith('[submitCard] SNS publish failed:', 'Topic does not exist');
+    expect(mockS3Send).toHaveBeenCalledTimes(5); // the card write still completed
+    expect(mockCFSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns only after the publish settles', async () => {
+    queueSuccessfulWrite(makeCurrentDeck(0));
+    let settled = false;
+    mockSnsSend.mockImplementationOnce(() => new Promise((resolve) => {
+      setTimeout(() => {
+        settled = true;
+        resolve({ MessageId: 'sns-1' });
+      }, 20);
+    }));
+    const submitHandler = await loadHandler();
+
+    await submitHandler(makeSQSEvent(card));
+
+    expect(settled).toBe(true);
+  });
+
+  it('returns null when the publish hits its two-second deadline', async () => {
+    queueSuccessfulWrite(makeCurrentDeck(0));
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort());
+    mockSnsSend.mockImplementationOnce((_command, options) => new Promise((_resolve, reject) => {
+      // The deadline has already passed, so the SDK rejects the call.
+      if (options.abortSignal.aborted) {
+        reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+      }
+    }));
+    const submitHandler = await loadHandler();
+
+    try {
+      const result = await submitHandler(makeSQSEvent(card));
+
+      expect(result).toBeNull();
+      expect(timeoutSpy).toHaveBeenCalledWith(2000);
+      expect(console.warn).toHaveBeenCalledWith('[submitCard] SNS publish failed:', 'The operation was aborted');
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+  });
+
+  it('makes no SNS call when ALERTS_TOPIC_ARN is unset', async () => {
+    delete process.env.ALERTS_TOPIC_ARN;
+    queueSuccessfulWrite(makeCurrentDeck(0));
+    const submitHandler = await loadHandler();
+
+    const result = await submitHandler(makeSQSEvent(card));
+
+    expect(result).toBeNull();
+    expect(mockSnsSend).not.toHaveBeenCalled();
+    expect(mockCFSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('publishes once, with the card id from the attempt that wins the write', async () => {
+    mockS3Send
+      .mockResolvedValueOnce(makeGetDeckResponse(makeCurrentDeck(2))) // attempt 1: GET
+      .mockRejectedValueOnce(preconditionFailed())                    // attempt 1: PUT loses the race
+      .mockResolvedValueOnce(makeGetDeckResponse(makeCurrentDeck(3))) // attempt 2: GET
+      .mockResolvedValueOnce({})                                      // attempt 2: PUT wins
+      .mockResolvedValueOnce({})                                      // card file
+      .mockResolvedValueOnce({})                                      // chunk
+      .mockResolvedValueOnce({});                                     // manifest
+    const submitHandler = await loadHandler();
+
+    const result = await submitHandler(makeSQSEvent(card));
+
+    expect(result).toBeNull();
+    expect(mockSnsSend).toHaveBeenCalledTimes(1);
+    const event = JSON.parse(mockSnsSend.mock.calls[0][0].input.Message);
+    expect(event.data.cardId).toBe(4);
+    expect(event.title).toBe('Card 4 created: Hello');
+  });
+
+  it('publishes nothing when all three attempts lose the write', async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      mockS3Send
+        .mockResolvedValueOnce(makeGetDeckResponse(makeCurrentDeck(1))) // GET
+        .mockRejectedValueOnce(preconditionFailed());                   // PUT loses
+    }
+    const submitHandler = await loadHandler();
+
+    const result = await submitHandler(makeSQSEvent(card, 'msg-exhausted'));
+
+    expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: 'msg-exhausted' }] });
+    expect(mockSnsSend).not.toHaveBeenCalled();
+  });
+
+  it('publishes nothing when the CloudFront invalidation fails', async () => {
+    queueSuccessfulWrite(makeCurrentDeck(0));
+    mockCFSend.mockRejectedValueOnce(new Error('CloudFront unavailable'));
+    const submitHandler = await loadHandler();
+
+    // The deck write has already committed on this path, so the redelivered message
+    // writes a second copy. That ordering predates this change.
+    const result = await submitHandler(makeSQSEvent(card, 'msg-cloudfront'));
+
+    expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: 'msg-cloudfront' }] });
+    expect(mockSnsSend).not.toHaveBeenCalled();
   });
 });
