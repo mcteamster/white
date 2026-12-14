@@ -81,6 +81,7 @@ export class WhiteApiStack extends cdk.Stack {
       environment: {
         WHITE_BUCKET: bucket.bucketName,
         DISTRIBUTION_ID: distributionId,
+        ALERTS_TOPIC_ARN: alertsTopic.topicArn,
       },
     });
     bucket.grantReadWrite(submitHandler);
@@ -88,6 +89,7 @@ export class WhiteApiStack extends cdk.Stack {
       actions: ['cloudfront:CreateInvalidation'],
       resources: [`arn:aws:cloudfront::${this.account}:distribution/${distributionId}`],
     }));
+    alertsTopic.grantPublish(submitHandler);
     submitHandler.addEventSource(new SqsEventSource(queue, { batchSize: 1 }));
 
     // Like Handler Lambda

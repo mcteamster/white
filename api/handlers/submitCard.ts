@@ -1,12 +1,15 @@
 import { SQSEvent, SQSBatchResponse } from 'aws-lambda';
 import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { CloudFrontClient, CreateInvalidationCommand } from "@aws-sdk/client-cloudfront";
+import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
 import { chunkKey } from '../lib/chunkKey.js';
 
 const s3Client = new S3Client({ region: 'us-east-1' });
 const cfClient = new CloudFrontClient();
+const snsClient = new SNSClient({ region: process.env.AWS_REGION ?? 'eu-central-1' });
 const bucketName = process.env.WHITE_BUCKET;
 const distributionId = process.env.DISTRIBUTION_ID;
+const alertsTopicArn = process.env.ALERTS_TOPIC_ARN;
 
 const MAX_RETRIES = 3;
 
@@ -144,6 +147,21 @@ export const submitHandler = async (event: SQSEvent): Promise<SQSBatchResponse |
             CallerReference: String(new Date()),
           },
         }));
+
+        // Notify ops topic — fire-and-forget, must not block card creation
+        if (alertsTopicArn) {
+          snsClient.send(new PublishCommand({
+            TopicArn: alertsTopicArn,
+            Subject: 'CardCreated',
+            Message: JSON.stringify({
+              event: 'CardCreated',
+              cardId: card.id,
+              title: card.content.title,
+              author: card.content.author,
+              date: card.content.date,
+            }),
+          })).catch((e: Error) => console.warn('[submitCard] SNS publish failed:', e.message));
+        }
 
         return null;
       } catch (error) {
