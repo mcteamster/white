@@ -2,6 +2,7 @@ import { SQSEvent, SQSBatchResponse } from 'aws-lambda';
 import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { CloudFrontClient, CreateInvalidationCommand } from "@aws-sdk/client-cloudfront";
 import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
+import { randomUUID } from 'node:crypto';
 import { chunkKey } from '../lib/chunkKey.js';
 
 const s3Client = new S3Client({ region: 'us-east-1' });
@@ -148,19 +149,28 @@ export const submitHandler = async (event: SQSEvent): Promise<SQSBatchResponse |
           },
         }));
 
-        // Notify ops topic — fire-and-forget, must not block card creation
+        // Notify ops topic. Await so the request finishes before the handler returns.
+        // Failures are logged and never thrown: a throw would make SQS redeliver the message.
         if (alertsTopicArn) {
-          snsClient.send(new PublishCommand({
-            TopicArn: alertsTopicArn,
-            Subject: 'CardCreated',
-            Message: JSON.stringify({
-              event: 'CardCreated',
-              cardId: card.id,
-              title: card.content.title,
-              author: card.content.author,
-              date: card.content.date,
-            }),
-          })).catch((e: Error) => console.warn('[submitCard] SNS publish failed:', e.message));
+          try {
+            await snsClient.send(new PublishCommand({
+              TopicArn: alertsTopicArn,
+              Subject: 'CardCreated',
+              // The relay checks that id and timestamp are strings before it overwrites them with SNS values.
+              Message: JSON.stringify({
+                id: randomUUID(),
+                timestamp: new Date().toISOString(),
+                source: 'white',
+                severity: 'ok',
+                title: `Card created: ${card.content.title}`,
+                detail: `${card.content.author} created card ${card.id}: ${card.content.description}`,
+                data: { cardId: card.id, author: card.content.author, date: card.content.date },
+                metadata: { format: 'relay-event', event: 'CardCreated' },
+              }),
+            }), { abortSignal: AbortSignal.timeout(2000) });
+          } catch (e) {
+            console.warn('[submitCard] SNS publish failed:', (e as Error).message);
+          }
         }
 
         return null;
